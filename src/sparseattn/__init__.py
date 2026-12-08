@@ -1,45 +1,67 @@
-"""Attention head pruning (initial implementation).
+"""Attention head pruning.
 
-Importance is aggregated into a fixed number of resident slots, so the pruning
-table keeps a constant footprint whatever the model size.
+Every head keeps its own pruning decision: the observed importance values are
+averaged per head and a head is dropped when its mean falls below the keep
+threshold.  The fitted table is a one-bit-per-head bitmask, so the serialized
+footprint grows with the model instead of being capped to a fixed slot count,
+while staying far below the budget for a few dozen heads.
 """
 
-_SLOTS = 16
-_MAGIC = b"AT0"
+_MAGIC = b"AT1"
+_KEEP_THRESHOLD = 0.5
+_MAX_HEAD = 1 << 20  # sanity bound on a queried head index
+
+
+def _head_index(head):
+    index = int(head)
+    if index < 0 or index > _MAX_HEAD:
+        raise ValueError("head index out of range: %r" % (head,))
+    return index
 
 
 def fit(samples):
-    totals = [0.0] * _SLOTS
-    counts = [0] * _SLOTS
+    totals = {}
+    counts = {}
     for head, value in samples:
-        slot = int(head) % _SLOTS
-        totals[slot] += float(value)
-        counts[slot] += 1
-    codes = bytearray()
-    for slot in range(_SLOTS):
-        mean = totals[slot] / counts[slot] if counts[slot] else 0.0
-        if mean < 0.0:
-            mean = 0.0
-        elif mean > 1.0:
-            mean = 1.0
-        codes.append(int(round(mean * 255.0)))
-    return {"codes": bytes(codes)}
+        index = _head_index(head)
+        totals[index] = totals.get(index, 0.0) + float(value)
+        counts[index] = counts.get(index, 0) + 1
+    kept = bytearray()
+    for index in sorted(totals):
+        mean = totals[index] / counts[index]
+        if mean < _KEEP_THRESHOLD:
+            continue
+        byte = index >> 3
+        while len(kept) <= byte:
+            kept.append(0)
+        kept[byte] |= 1 << (index & 7)
+    width = max(totals) + 1 if totals else 0
+    return {"kept": bytes(kept), "width": width}
 
 
 def score(model, queries):
-    codes = model["codes"]
+    kept = model["kept"]
+    width = model["width"]
     out = []
     for query in queries:
-        slot = int(query) % _SLOTS
-        out.append(1 if codes[slot] / 255.0 >= 0.5 else 0)
+        index = _head_index(query)
+        if index >= width or (index >> 3) >= len(kept):
+            out.append(0)
+        else:
+            out.append((kept[index >> 3] >> (index & 7)) & 1)
     return out
 
 
 def serialize(model):
-    return _MAGIC + model["codes"]
+    kept = model["kept"]
+    return _MAGIC + model["width"].to_bytes(2, "little") + kept
 
 
 def deserialize(data):
     if data[:3] != _MAGIC:
         raise ValueError("unsupported pruning table")
-    return {"codes": data[3:]}
+    payload = data[3:]
+    if len(payload) < 2:
+        raise ValueError("truncated pruning table")
+    width = int.from_bytes(payload[:2], "little")
+    return {"kept": payload[2:], "width": width}
