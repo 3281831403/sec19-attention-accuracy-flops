@@ -1,0 +1,8 @@
+[project]
+name = "sec19-attention-accuracy-flops"
+version = "0.1.0"
+description = "Attention head pruning table trading decision accuracy against serialized bytes"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
